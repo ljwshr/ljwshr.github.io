@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>GD32H75E BETA V3 · 四舵轮轮足底盘 3D 交互仿真</title>
+  <meta name="description" content="GD32H75E_BETA_V3 四舵轮轮足底盘 12 自由度运动学、全向行走与 7 路 KS203 超声波测距在线 3D 仿真平台。" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231e3a4c'/%3E%3Crect x='14' y='18' width='36' height='28' rx='10' fill='%23eef2f6'/%3E%3Ccircle cx='15' cy='16' r='6' fill='%230ea5a4'/%3E%3Ccircle cx='49' cy='16' r='6' fill='%230ea5a4'/%3E%3Ccircle cx='15' cy='48' r='6' fill='%230ea5a4'/%3E%3Ccircle cx='49' cy='48' r='6' fill='%230ea5a4'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.min.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Full-bleed 3D Simulation Viewport -->
+    <main id="viewport-wrap" class="viewport-wrap" aria-label="3D 底盘仿真视口">
+      <canvas id="sim-canvas"></canvas>
+
+      <!-- Loading Overlay -->
+      <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite">
+        <div class="loading-card">
+          <div class="spinner" aria-hidden="true"></div>
+          <div class="loading-title">正在加载 GD32H75E_BETA_V3 3D 模型…</div>
+          <div id="loading-detail" class="loading-detail">装配 47 个底盘分件与 12 自由度运动学树</div>
+        </div>
+      </div>
+
+      <!-- Top Floating Bar -->
+      <header class="top-bar">
+        <div class="brand-cluster">
+          <div class="brand-title-row">
+            <h1>GD32H75E BETA V3</h1>
+            <span class="spec-tag">12-DOF 四舵轮轮足</span>
+          </div>
+          <div class="telemetry-strip" aria-label="实时状态遥测">
+            <div class="tele-item">
+              <span class="tele-label">Vx</span>
+              <span id="tele-vx" class="tele-val">0.00</span>
+              <span class="tele-unit">m/s</span>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">Vy</span>
+              <span id="tele-vy" class="tele-val">0.00</span>
+              <span class="tele-unit">m/s</span>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">Wz</span>
+              <span id="tele-wz" class="tele-val">0.00</span>
+              <span class="tele-unit">rad/s</span>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">离地</span>
+              <span id="tele-clearance" class="tele-val">82</span>
+              <span class="tele-unit">mm</span>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">坐标</span>
+              <span id="tele-pose" class="tele-val">0.00, 0.00</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="toolbar-cluster">
+          <div class="segmented" role="group" aria-label="视角切换">
+            <button type="button" class="seg-btn active" data-cam="follow" id="cam-follow">跟随</button>
+            <button type="button" class="seg-btn" data-cam="free" id="cam-free">自由</button>
+            <button type="button" class="seg-btn" data-cam="top" id="cam-top">俯视</button>
+            <button type="button" class="seg-btn" data-cam="side" id="cam-side">侧视</button>
+          </div>
+
+          <select id="arena-select" class="tool-select" aria-label="选择仿真场景">
+            <option value="obstacles" selected>障碍测试场</option>
+            <option value="corridor">窄道穿行</option>
+            <option value="open">空旷平地</option>
+          </select>
+
+          <button type="button" id="btn-trail" class="tool-btn active" title="显示/隐藏运动轨迹">轨迹</button>
+          <button type="button" id="btn-beams" class="tool-btn active" title="显示/隐藏超声波束">超声</button>
+          <button type="button" id="btn-reset" class="tool-btn" title="复位小车位置与姿态">复位</button>
+          <button type="button" id="btn-panel-toggle" class="tool-btn panel-toggle-btn" title="展开/收起控制面板" aria-expanded="true">面板</button>
+        </div>
+      </header>
+
+      <!-- Obstacle Warning Banner (dynamic) -->
+      <div id="alert-banner" class="alert-banner" hidden role="alert">
+        <span id="alert-text">近距障碍告警</span>
+      </div>
+
+      <!-- Bottom-left Keyboard Legend -->
+      <aside class="shortcut-bar" aria-label="键盘快捷键说明">
+        <span><kbd>W</kbd><kbd>S</kbd> 前进/后退</span>
+        <span><kbd>A</kbd><kbd>D</kbd> 左/右横移</span>
+        <span><kbd>Q</kbd><kbd>E</kbd> 原地旋转</span>
+        <span><kbd>R</kbd><kbd>F</kbd> 站起/趴下</span>
+        <span><kbd>Space</kbd> 急停</span>
+      </aside>
+    </main>
+
+    <!-- Right-side Engineering Control Drawer -->
+    <aside id="control-panel" class="control-panel" aria-label="底盘仿真控制面板">
+      <nav class="panel-tabs" role="tablist" aria-label="功能选项卡">
+        <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="drive" id="tab-drive">行走控制</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="joints" id="tab-joints">12-DOF 姿态</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="sensors" id="tab-sensors">7路超声</button>
+      </nav>
+
+      <!-- TAB 1: Locomotion & Swerve Drive -->
+      <section class="tab-pane active" id="pane-drive" role="tabpanel" aria-labelledby="tab-drive">
+        <div class="section-block">
+          <div class="section-head">
+            <h2>驱动模式</h2>
+            <button type="button" id="btn-estop" class="estop-btn" aria-pressed="false">急停 E-STOP</button>
+          </div>
+          <div class="mode-grid" role="group" aria-label="选择驱动模式">
+            <button type="button" class="mode-btn active" data-mode="swerve" id="mode-swerve">
+              <span class="mode-name">全向舵轮</span>
+              <span class="mode-sub">Vx + Vy + Wz 混合</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="crab" id="mode-crab">
+              <span class="mode-name">蟹行平移</span>
+              <span class="mode-sub">四轮同角斜行</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="spin" id="mode-spin">
+              <span class="mode-name">原地自转</span>
+              <span class="mode-sub">±51.5° X 型轮姿</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="auto" id="mode-auto">
+              <span class="mode-name">自动避障</span>
+              <span class="mode-sub">KS203 自主巡航</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2>虚拟摇杆操控</h2>
+            <span class="section-note">拖拽移动 · 滑条旋转</span>
+          </div>
+          <div class="joystick-row">
+            <div class="joy-wrap">
+              <div id="move-joystick" class="joystick-pad" aria-label="平面移动摇杆">
+                <div class="joy-cross-h"></div>
+                <div class="joy-cross-v"></div>
+                <span class="joy-dir joy-n">前</span>
+                <span class="joy-dir joy-s">后</span>
+                <span class="joy-dir joy-w">左</span>
+                <span class="joy-dir joy-e">右</span>
+                <div id="move-knob" class="joystick-knob"></div>
+              </div>
+            </div>
+
+            <!-- Live 4-Wheel Swerve Vector Diagram -->
+            <div class="swerve-viz-wrap">
+              <svg id="swerve-svg" class="swerve-svg" viewBox="0 0 140 160" aria-label="四舵轮实时轮角示意图">
+                <!-- Body outline -->
+                <rect x="38" y="34" width="64" height="92" rx="16" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5" />
+                <!-- Forward arrow -->
+                <polygon points="70,22 65,31 75,31" fill="#0f766e" />
+                <text x="70" y="84" text-anchor="middle" font-size="9" fill="#64748b" font-weight="600">BETA V3</text>
+                <!-- Wheel groups transformed dynamically -->
+                <g id="viz-fl" transform="translate(26, 38)">
+                  <rect x="-6" y="-13" width="12" height="26" rx="3" fill="#1e293b" />
+                  <line x1="0" y1="0" x2="0" y2="-16" stroke="#0ea5a4" stroke-width="2.2" stroke-linecap="round" class="viz-vec" />
+                </g>
+                <g id="viz-fr" transform="translate(114, 38)">
+                  <rect x="-6" y="-13" width="12" height="26" rx="3" fill="#1e293b" />
+                  <line x1="0" y1="0" x2="0" y2="-16" stroke="#0ea5a4" stroke-width="2.2" stroke-linecap="round" class="viz-vec" />
+                </g>
+                <g id="viz-rl" transform="translate(26, 122)">
+                  <rect x="-6" y="-13" width="12" height="26" rx="3" fill="#1e293b" />
+                  <line x1="0" y1="0" x2="0" y2="-16" stroke="#0ea5a4" stroke-width="2.2" stroke-linecap="round" class="viz-vec" />
+                </g>
+                <g id="viz-rr" transform="translate(114, 122)">
+                  <rect x="-6" y="-13" width="12" height="26" rx="3" fill="#1e293b" />
+                  <line x1="0" y1="0" x2="0" y2="-16" stroke="#0ea5a4" stroke-width="2.2" stroke-linecap="round" class="viz-vec" />
+                </g>
+                <text id="viz-fl-txt" x="26" y="17" text-anchor="middle" font-size="9" fill="#334155">FL 0°</text>
+                <text id="viz-fr-txt" x="114" y="17" text-anchor="middle" font-size="9" fill="#334155">FR 0°</text>
+                <text id="viz-rl-txt" x="26" y="151" text-anchor="middle" font-size="9" fill="#334155">RL 0°</text>
+                <text id="viz-rr-txt" x="114" y="151" text-anchor="middle" font-size="9" fill="#334155">RR 0°</text>
+              </svg>
+            </div>
+          </div>
+
+          <!-- Yaw slider for touch/mouse -->
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>旋转控制 (左转 +Wz / 右转 -Wz)</span>
+              <span id="yaw-cmd-val" class="mono">0.00 rad/s</span>
+            </div>
+            <input id="yaw-slider" type="range" min="-1" max="1" step="0.02" value="0" aria-label="旋转角速度控制" />
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2>速度上限与安全</h2>
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>最大线速度</span>
+              <span id="max-speed-val" class="mono">0.80 m/s</span>
+            </div>
+            <input id="max-speed" type="range" min="0.2" max="1.6" step="0.05" value="0.80" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>最大角速度</span>
+              <span id="max-yaw-val" class="mono">1.40 rad/s</span>
+            </div>
+            <input id="max-yaw" type="range" min="0.4" max="2.6" step="0.1" value="1.40" />
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="chk-safety-brake" checked />
+            <span>启用近距超声防撞刹车 (&lt; 0.30 m)</span>
+          </label>
+          <div class="inline-actions">
+            <button type="button" id="btn-clear-trail" class="secondary-btn">清除轨迹</button>
+            <button type="button" id="btn-demo-figure8" class="secondary-btn">8 字轨迹演示</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: 12-DOF Posture & Individual Joints -->
+      <section class="tab-pane" id="pane-joints" role="tabpanel" aria-labelledby="tab-joints">
+        <div class="section-block">
+          <div class="section-head">
+            <h2>快捷姿态预设</h2>
+            <span class="section-note">EYou PHU 胯部 -30°~+40°</span>
+          </div>
+          <div class="preset-grid">
+            <button type="button" class="preset-btn" data-preset="crouch">趴下 (-30°)</button>
+            <button type="button" class="preset-btn active" data-preset="neutral">中位 (0°)</button>
+            <button type="button" class="preset-btn" data-preset="stand">站高 (+35°)</button>
+            <button type="button" class="preset-btn" data-preset="pitch_fwd">前俯姿态</button>
+            <button type="button" class="preset-btn" data-preset="pitch_back">仰头姿态</button>
+            <button type="button" class="preset-btn" data-preset="roll_left">左侧倾斜</button>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2>机身耦合姿态</h2>
+            <span id="posture-height-badge" class="mono-badge">离地 82 mm</span>
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>整体起趴角 (Hip)</span>
+              <span id="hip-all-val" class="mono">0.0°</span>
+            </div>
+            <input id="hip-all" type="range" min="-30" max="40" step="0.5" value="0" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>俯仰差动 (Pitch)</span>
+              <span id="pitch-val" class="mono">0.0°</span>
+            </div>
+            <input id="pitch-slider" type="range" min="-20" max="20" step="0.5" value="0" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <span>横滚差动 (Roll)</span>
+              <span id="roll-val" class="mono">0.0°</span>
+            </div>
+            <input id="roll-slider" type="range" min="-20" max="20" step="0.5" value="0" />
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2>12 关节单轴调试</h2>
+            <label class="switch-inline">
+              <input type="checkbox" id="chk-manual-joints" />
+              <span>手动接管</span>
+            </label>
+          </div>
+          <p class="panel-hint">开启“手动接管”后可单独拖动各腿胯部 (-30°~+40°) 与转向 (-90°~+90°) 检验机械运动包络与干涉间隙。</p>
+          <div id="joint-cards" class="joint-cards"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: 7-Channel KS203 Ultrasonic Simulation -->
+      <section class="tab-pane" id="pane-sensors" role="tabpanel" aria-labelledby="tab-sensors">
+        <div class="section-block">
+          <div class="section-head">
+            <h2>KS203 超声波配置</h2>
+            <span class="section-note">量程 0.05 ~ 3.50 m</span>
+          </div>
+          <div class="segmented full-width" role="group" aria-label="超声通道过滤">
+            <button type="button" class="seg-btn active" data-us-filter="all" id="us-filter-all">全部 7 路</button>
+            <button type="button" class="seg-btn" data-us-filter="installed" id="us-filter-installed">仅实装 (3/4/7)</button>
+          </div>
+          <label class="check-row" style="margin-top: 10px;">
+            <input type="checkbox" id="chk-show-cones" checked />
+            <span>3D 视口渲染 50° 超声波束与命中点</span>
+          </label>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2>实时测距通道</h2>
+            <span id="min-dist-badge" class="mono-badge">最近 -- m</span>
+          </div>
+          <div id="us-list" class="us-list"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2>硬件参数速查</h2>
+          </div>
+          <dl class="spec-dl">
+            <div><dt>前后轴距 2a</dt><dd>410 mm</dd></div>
+            <div><dt>左右轮距 2b</dt><dd>326 mm</dd></div>
+            <div><dt>驱动轮径 Ø</dt><dd>120 mm (R=60)</dd></div>
+            <div><dt>原地 X 轮角</dt><dd>±51.52°</dd></div>
+            <div><dt>转向范围</dt><dd>±90°</dd></div>
+            <div><dt>胯部范围</dt><dd>-30° ~ +40°</dd></div>
+          </dl>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <script type="module" src="./sim.js"></script>
+</body>
+</html>
