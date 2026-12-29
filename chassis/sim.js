@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/controls/OrbitControls.js';
 import { GLTFLoader } from './vendor/loaders/GLTFLoader.js';
+import { RoomEnvironment } from './vendor/environments/RoomEnvironment.js';
 
 // ============================================================================
 // GD32H75E_BETA_V3 Hardware Constants (from CHASSIS_3D_MODEL_SPEC.md & URDF)
@@ -126,29 +127,35 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.08;
+renderer.toneMappingExposure = 1.04;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xe6ecf2);
 scene.fog = new THREE.Fog(0xe6ecf2, 11, 28);
 
+// Studio IBL Environment Map for realistic clearcoat shells & brushed aluminum reflections
+const pmremGenerator = new THREE.PMREMGenerator(renderer);
+const studioEnv = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environment = studioEnv;
+scene.environmentIntensity = 0.82;
+
 const camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 0.04, 60);
-camera.position.set(1.15, 0.92, 1.35);
+camera.position.set(0.95, 0.72, 1.08);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.maxPolarAngle = Math.PI * 0.485;
-controls.minDistance = 0.45;
+controls.minDistance = 0.36;
 controls.maxDistance = 12;
-controls.target.set(0, 0.16, 0);
+controls.target.set(0, 0.15, 0);
 
-// Studio 3-point lighting
-const hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x94a3b8, 0.95);
+// Studio 3-point lighting (balanced with RoomEnvironment IBL)
+const hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x94a3b8, 0.55);
 scene.add(hemiLight);
 
-const dirLight = new THREE.DirectionalLight(0xffffff, 1.45);
-dirLight.position.set(4.5, 8.0, 5.2);
+const dirLight = new THREE.DirectionalLight(0xfffcf7, 1.35);
+dirLight.position.set(4.2, 7.5, 5.0);
 dirLight.castShadow = true;
 dirLight.shadow.mapSize.set(2048, 2048);
 dirLight.shadow.camera.near = 1;
@@ -158,11 +165,12 @@ dirLight.shadow.camera.left = -dCam;
 dirLight.shadow.camera.right = dCam;
 dirLight.shadow.camera.top = dCam;
 dirLight.shadow.camera.bottom = -dCam;
-dirLight.shadow.bias = -0.0005;
+dirLight.shadow.bias = -0.0004;
+dirLight.shadow.normalBias = 0.015;
 scene.add(dirLight);
 
-const rimLight = new THREE.DirectionalLight(0xdbeafe, 0.55);
-rimLight.position.set(-4.5, 3.5, -4.0);
+const rimLight = new THREE.DirectionalLight(0xdbeafe, 0.50);
+rimLight.position.set(-4.5, 3.2, -4.2);
 scene.add(rimLight);
 
 // Procedural meter-scale studio floor texture
@@ -375,10 +383,614 @@ const legRig = {}; // { FL: { hipPivot, levelPivot, steerPivot, wheelPivot, def 
 const usVisuals = []; // { def, originGroup, coneMesh, rayLine, hitDot }
 let modelLoaded = false;
 let estopMaterial = null;
+let chestAccentMaterial = null;
+let contactShadowMesh = null;
 
 function reparentAtPivot(mesh, targetGroup, pivotPos) {
   mesh.position.set(-pivotPos.x, -pivotPos.y, -pivotPos.z);
   targetGroup.add(mesh);
+}
+
+// ============================================================================
+// Procedural PBR Surface Textures & Materials (Zero external image files)
+// ============================================================================
+function generateBoxUVs(geometry, scale = 8.0) {
+  const pos = geometry.attributes.position;
+  const nrm = geometry.attributes.normal;
+  if (!pos || !nrm) return;
+  const uvs = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const ax = Math.abs(nrm.getX(i));
+    const ay = Math.abs(nrm.getY(i));
+    const az = Math.abs(nrm.getZ(i));
+    if (ay >= ax && ay >= az) {
+      uvs[i * 2] = x * scale;
+      uvs[i * 2 + 1] = z * scale;
+    } else if (ax >= ay && ax >= az) {
+      uvs[i * 2] = z * scale;
+      uvs[i * 2 + 1] = y * scale;
+    } else {
+      uvs[i * 2] = x * scale;
+      uvs[i * 2 + 1] = y * scale;
+    }
+  }
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+}
+
+function createBrushedMetalTexture() {
+  const w = 256;
+  const h = 256;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#c8c8c8';
+  ctx.fillRect(0, 0, w, h);
+
+  // Horizontal brushed hairlines
+  for (let y = 0; y < h; y++) {
+    const base = 175 + Math.floor(Math.sin(y * 1.7) * 14 + ((y * 37) % 29));
+    ctx.fillStyle = `rgb(${base},${base},${base})`;
+    ctx.fillRect(0, y, w, 1);
+  }
+  for (let i = 0; i < 420; i++) {
+    const y = (i * 53) % h;
+    const x = (i * 97) % w;
+    const len = 30 + ((i * 23) % 90);
+    const v = i % 2 === 0 ? 225 : 155;
+    ctx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    ctx.fillRect(x, y, len, 1);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 2);
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function createMicroGrainTexture(baseVal = 128, spread = 24) {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let i = 0; i < d.length; i += 4) {
+    const v = Math.max(0, Math.min(255, Math.round(baseVal + (rand() - 0.5) * spread)));
+    d[i] = v;
+    d[i + 1] = v;
+    d[i + 2] = v;
+    d[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 3);
+  return tex;
+}
+
+function createTireTextures() {
+  // u = around tire circumference (wraps 24x), v = across profile (0=left bead, 0.5=crown, 1=right bead)
+  const w = 512;
+  const h = 512;
+
+  const albedoC = document.createElement('canvas');
+  albedoC.width = w;
+  albedoC.height = h;
+  const aCtx = albedoC.getContext('2d');
+
+  const bumpC = document.createElement('canvas');
+  bumpC.width = w;
+  bumpC.height = h;
+  const bCtx = bumpC.getContext('2d');
+
+  // Base vulcanized dark charcoal rubber
+  aCtx.fillStyle = '#1b1d21';
+  aCtx.fillRect(0, 0, w, h);
+  bCtx.fillStyle = '#505050';
+  bCtx.fillRect(0, 0, w, h);
+
+  // Subtle rubber micro-stipple
+  let seed = 9182;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let i = 0; i < 6500; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    const v = 22 + Math.floor(rand() * 16);
+    aCtx.fillStyle = `rgb(${v},${v + 1},${v + 3})`;
+    aCtx.fillRect(x, y, 2, 2);
+    const bv = 72 + Math.floor(rand() * 24);
+    bCtx.fillStyle = `rgb(${bv},${bv},${bv})`;
+    bCtx.fillRect(x, y, 2, 2);
+  }
+
+  // Tread band region in v: [0.20, 0.80]
+  const treadTop = h * 0.21;
+  const treadBot = h * 0.79;
+  const midY = h * 0.5;
+
+  // Raised directional chevron tread blocks (6 repeats per tile -> 24 lugs around wheel when repeat.x = 4)
+  const reps = 6;
+  const stepX = w / reps;
+  for (let i = -1; i <= reps; i++) {
+    const bx = i * stepX;
+
+    // Left chevron block
+    const drawBlock = (yStart, yEnd, skew) => {
+      aCtx.fillStyle = '#26292f';
+      bCtx.fillStyle = '#dcdcdc';
+      [aCtx, bCtx].forEach((ctx) => {
+        ctx.beginPath();
+        ctx.moveTo(bx + 8, yStart);
+        ctx.lineTo(bx + stepX * 0.68, yStart);
+        ctx.lineTo(bx + stepX * 0.68 + skew, yEnd);
+        ctx.lineTo(bx + 8 + skew, yEnd);
+        ctx.closePath();
+        ctx.fill();
+      });
+
+      // Thin sipes inside each block for realism
+      bCtx.strokeStyle = '#606060';
+      bCtx.lineWidth = 2.5;
+      bCtx.beginPath();
+      bCtx.moveTo(bx + stepX * 0.36, yStart + 6);
+      bCtx.lineTo(bx + stepX * 0.36 + skew * 0.85, yEnd - 6);
+      bCtx.stroke();
+    };
+
+    drawBlock(treadTop + 4, midY - 12, 26);
+    drawBlock(midY + 12, treadBot - 4, -26);
+  }
+
+  // Central circumferential drainage channel (dark recessed groove)
+  aCtx.fillStyle = '#121417';
+  aCtx.fillRect(0, midY - 10, w, 20);
+  bCtx.fillStyle = '#181818';
+  bCtx.fillRect(0, midY - 10, w, 20);
+
+  // Sidewall decorative molded ribs (v near 0.14 and 0.86)
+  [h * 0.13, h * 0.16, h * 0.84, h * 0.87].forEach((yy) => {
+    aCtx.fillStyle = '#23262c';
+    aCtx.fillRect(0, yy, w, 4);
+    bCtx.fillStyle = '#989898';
+    bCtx.fillRect(0, yy, w, 4);
+  });
+
+  const albedoTex = new THREE.CanvasTexture(albedoC);
+  albedoTex.colorSpace = THREE.SRGBColorSpace;
+  albedoTex.wrapS = THREE.RepeatWrapping;
+  albedoTex.wrapT = THREE.ClampToEdgeWrapping;
+  albedoTex.repeat.set(4, 1);
+  albedoTex.anisotropy = 8;
+
+  const bumpTex = new THREE.CanvasTexture(bumpC);
+  bumpTex.wrapS = THREE.RepeatWrapping;
+  bumpTex.wrapT = THREE.ClampToEdgeWrapping;
+  bumpTex.repeat.set(4, 1);
+  bumpTex.anisotropy = 8;
+
+  return { albedoTex, bumpTex };
+}
+
+function createContactShadowTexture() {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createRadialGradient(size / 2, size / 2, size * 0.08, size / 2, size / 2, size * 0.48);
+  grad.addColorStop(0, 'rgba(15, 23, 42, 0.42)');
+  grad.addColorStop(0.55, 'rgba(15, 23, 42, 0.20)');
+  grad.addColorStop(1, 'rgba(15, 23, 42, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(c);
+  return tex;
+}
+
+function createSurfaceMaterials() {
+  const brushedTex = createBrushedMetalTexture();
+  const fineGrainTex = createMicroGrainTexture(128, 30);
+  const shellGrainTex = createMicroGrainTexture(128, 12);
+  const tireTex = createTireTextures();
+
+  return {
+    // Automotive pearl-white ABS shell with soft satin clearcoat
+    shell_white: new THREE.MeshPhysicalMaterial({
+      color: 0xf4f6f9,
+      roughness: 0.28,
+      metalness: 0.04,
+      clearcoat: 0.85,
+      clearcoatRoughness: 0.14,
+      bumpMap: shellGrainTex,
+      bumpScale: 0.00025,
+    }),
+    // Deep industrial teal lower hull with semi-gloss clearcoat
+    shell_teal: new THREE.MeshPhysicalMaterial({
+      color: 0x2a5766,
+      roughness: 0.34,
+      metalness: 0.10,
+      clearcoat: 0.68,
+      clearcoatRoughness: 0.20,
+      bumpMap: shellGrainTex,
+      bumpScale: 0.0003,
+    }),
+    // Plum-purple rear hood with glossy automotive clearcoat
+    shell_purple: new THREE.MeshPhysicalMaterial({
+      color: 0x673666,
+      roughness: 0.30,
+      metalness: 0.08,
+      clearcoat: 0.78,
+      clearcoatRoughness: 0.16,
+      bumpMap: shellGrainTex,
+      bumpScale: 0.00025,
+    }),
+    // Brushed natural CNC anodized aluminum
+    metal_silver: new THREE.MeshStandardMaterial({
+      color: 0xc9cfd6,
+      metalness: 0.84,
+      roughness: 0.30,
+      roughnessMap: brushedTex,
+      bumpMap: brushedTex,
+      bumpScale: 0.0007,
+    }),
+    // Bead-blasted dark anodized aluminum (forks, hip drums)
+    metal_dark: new THREE.MeshStandardMaterial({
+      color: 0x2d3239,
+      metalness: 0.76,
+      roughness: 0.38,
+      bumpMap: fineGrainTex,
+      bumpScale: 0.0006,
+    }),
+    // Gunmetal titanium-grey anodized aluminum (swingarms, steer housings)
+    actuator_grey: new THREE.MeshStandardMaterial({
+      color: 0x4b535e,
+      metalness: 0.78,
+      roughness: 0.34,
+      bumpMap: fineGrainTex,
+      bumpScale: 0.00055,
+    }),
+    // Matte molded rubber tire with directional tread bump
+    rubber_tire: new THREE.MeshStandardMaterial({
+      map: tireTex.albedoTex,
+      bumpMap: tireTex.bumpTex,
+      bumpScale: 0.0028,
+      roughness: 0.88,
+      metalness: 0.04,
+    }),
+    // Solid tread lug rubber matching tire compound
+    rubber_lug: new THREE.MeshStandardMaterial({
+      color: 0x22252b,
+      roughness: 0.86,
+      metalness: 0.05,
+      bumpMap: fineGrainTex,
+      bumpScale: 0.0009,
+    }),
+    // Dark rubber gasket trim
+    rubber_trim: new THREE.MeshStandardMaterial({
+      color: 0x1b1e23,
+      roughness: 0.82,
+      metalness: 0.05,
+    }),
+    // Polished 304 stainless steel fastener bolts
+    stainless_bolt: new THREE.MeshStandardMaterial({
+      color: 0xe6ebf0,
+      metalness: 0.94,
+      roughness: 0.18,
+    }),
+    // Deep recessed anodized hub rotor dish
+    hub_dish_dark: new THREE.MeshStandardMaterial({
+      color: 0x232830,
+      metalness: 0.80,
+      roughness: 0.34,
+      bumpMap: fineGrainTex,
+      bumpScale: 0.0004,
+    }),
+    // Glossy optical depth-camera glass lens
+    optical_glass: new THREE.MeshPhysicalMaterial({
+      color: 0x0a1320,
+      roughness: 0.06,
+      metalness: 0.12,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      reflectivity: 1.0,
+    }),
+    // E-stop red mushroom cap
+    estop_red: new THREE.MeshPhysicalMaterial({
+      color: 0xd92626,
+      roughness: 0.26,
+      metalness: 0.02,
+      clearcoat: 0.75,
+      clearcoatRoughness: 0.18,
+    }),
+    // KS203 Ultrasonic sensor metallic mesh face
+    sensor_green: new THREE.MeshStandardMaterial({
+      color: 0x1f8f47,
+      roughness: 0.42,
+      metalness: 0.25,
+      bumpMap: fineGrainTex,
+      bumpScale: 0.0008,
+    }),
+    // Chest heartbeat LED accent bay (warm RGB(255, 70, 0) from spec)
+    chest_accent: new THREE.MeshStandardMaterial({
+      color: 0xd64015,
+      emissive: new THREE.Color(0xff4600),
+      emissiveIntensity: 0.55,
+      roughness: 0.32,
+      metalness: 0.08,
+    }),
+  };
+}
+
+// ============================================================================
+// High-Detail Procedural Hub-Motor Wheel Assembly (Ø120 mm × 54 mm, 6-Bolt CNC)
+// ============================================================================
+function createSharedWheelGeometries() {
+  const R = SPEC.wheelRadius; // 0.060 m
+  const halfW = 0.027;        // 54 mm / 2
+  const rBead = 0.0395;       // Inner bead seating onto Ø80 mm CNC rim
+
+  // 1) Smooth crowned balloon tire profile (revolved around Y, then rotated to X axle)
+  const profPts = [];
+  const steps = 28;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps; // 0 -> 1 across width [-halfW, +halfW]
+    const s = (t - 0.5) * 2.0; // -1 -> +1
+    const absS = Math.abs(s);
+
+    let y = s * halfW;
+    let r;
+    if (absS <= 0.72) {
+      // Gently crowned wide contact tread patch
+      const u = absS / 0.72;
+      r = R - 0.0022 * Math.pow(u, 2.4);
+    } else {
+      // Rounded rubber sidewall curving smoothly down to rim bead
+      const u = (absS - 0.72) / 0.28;
+      const angle = u * (Math.PI * 0.5);
+      r = rBead + (R - 0.0022 - rBead) * Math.cos(angle);
+      y = Math.sign(s) * (halfW * 0.72 + halfW * 0.28 * Math.sin(angle));
+    }
+    profPts.push(new THREE.Vector2(r, y));
+  }
+  const tireGeo = new THREE.LatheGeometry(profPts, 64);
+  tireGeo.rotateZ(Math.PI / 2); // Align wheel axis along +X
+
+  // 2) Single 3D molded chevron tread lug (instanced / placed around crown)
+  const lugGeo = new THREE.BoxGeometry(0.0155, 0.0022, 0.0056);
+
+  // 3) Outer CNC chamfered brushed rim lip ring (both faces)
+  const rimOuterGeo = new THREE.CylinderGeometry(0.0405, 0.0405, 0.055, 48, 1, true);
+  rimOuterGeo.rotateZ(Math.PI / 2);
+
+  // Stepped rim lip torus on each side
+  const rimLipGeo = new THREE.TorusGeometry(0.0375, 0.0030, 14, 48);
+  rimLipGeo.rotateY(Math.PI / 2);
+
+  // 4) Recessed dark anodized hub motor dish
+  const dishGeo = new THREE.CylinderGeometry(0.0365, 0.0365, 0.049, 48);
+  dishGeo.rotateZ(Math.PI / 2);
+
+  // 5) Central brushed aluminum axle boss cap
+  const centerBossGeo = new THREE.CylinderGeometry(0.0145, 0.0165, 0.0565, 36);
+  centerBossGeo.rotateZ(Math.PI / 2);
+
+  // Dark inner hex axle bore
+  const axleBoreGeo = new THREE.CylinderGeometry(0.0065, 0.0065, 0.0575, 6);
+  axleBoreGeo.rotateZ(Math.PI / 2);
+
+  // 6) M4 Stainless socket-head bolt (head + dark hex recess)
+  const boltGeo = new THREE.CylinderGeometry(0.0026, 0.0026, 0.0028, 12);
+  boltGeo.rotateZ(Math.PI / 2);
+
+  // 7) Radial hub cooling spoke rib
+  const spokeGeo = new THREE.BoxGeometry(0.0026, 0.018, 0.0032);
+
+  return { tireGeo, lugGeo, rimOuterGeo, rimLipGeo, dishGeo, centerBossGeo, axleBoreGeo, boltGeo, spokeGeo };
+}
+
+function buildDetailedWheelGroup(geos, mats) {
+  const group = new THREE.Group();
+
+  // Tire carcass with tread bump + albedo texture
+  const tireMesh = new THREE.Mesh(geos.tireGeo, mats.rubber_tire);
+  tireMesh.castShadow = true;
+  tireMesh.receiveShadow = true;
+  group.add(tireMesh);
+
+  // 24 staggered physical 3D chevron tread lugs around the tire crown
+  const lugCount = 24;
+  const rLug = SPEC.wheelRadius - 0.0005;
+  for (let i = 0; i < lugCount; i++) {
+    const theta = (i / lugCount) * Math.PI * 2;
+    for (const side of [-1, 1]) {
+      const a = theta + (side > 0 ? 0.0 : Math.PI / lugCount);
+      const lug = new THREE.Mesh(geos.lugGeo, mats.rubber_lug);
+      const ly = Math.cos(a) * rLug;
+      const lz = Math.sin(a) * rLug;
+      lug.position.set(side * 0.0098, ly, lz);
+      // Orient lug tangent to tire circumference and angled in chevron V
+      lug.rotation.set(a, 0, 0);
+      lug.rotateY(side * 0.34);
+      lug.castShadow = false;
+      lug.receiveShadow = true;
+      group.add(lug);
+    }
+  }
+
+  // CNC Hub Motor Core & Rim
+  const dish = new THREE.Mesh(geos.dishGeo, mats.hub_dish_dark);
+  dish.castShadow = true;
+  dish.receiveShadow = true;
+  group.add(dish);
+
+  const rimBand = new THREE.Mesh(geos.rimOuterGeo, mats.metal_silver);
+  group.add(rimBand);
+
+  const centerBoss = new THREE.Mesh(geos.centerBossGeo, mats.metal_silver);
+  centerBoss.castShadow = true;
+  group.add(centerBoss);
+
+  const axleBore = new THREE.Mesh(geos.axleBoreGeo, mats.hub_dish_dark);
+  group.add(axleBore);
+
+  // Side rim lips, radial milled spokes, and 6 stainless socket bolts on both faces
+  for (const side of [-1, 1]) {
+    const lip = new THREE.Mesh(geos.rimLipGeo, mats.metal_silver);
+    lip.position.x = side * 0.0255;
+    group.add(lip);
+
+    // 6 radial CNC spokes + 6 stainless bolts on Ø52 mm bolt circle
+    for (let k = 0; k < 6; k++) {
+      const ang = (k / 6) * Math.PI * 2;
+      const spoke = new THREE.Mesh(geos.spokeGeo, mats.actuator_grey);
+      spoke.position.set(side * 0.0252, Math.cos(ang) * 0.025, Math.sin(ang) * 0.025);
+      spoke.rotation.x = ang;
+      group.add(spoke);
+
+      const bolt = new THREE.Mesh(geos.boltGeo, mats.stainless_bolt);
+      bolt.position.set(side * 0.0268, Math.cos(ang + Math.PI / 6) * 0.0245, Math.sin(ang + Math.PI / 6) * 0.0245);
+      group.add(bolt);
+    }
+  }
+
+  return group;
+}
+
+// ============================================================================
+// Fine Industrial & Mechanical Accents (Optical Nose Lens, Bolts, Seam Trim)
+// ============================================================================
+function addChassisFineDetails(mats) {
+  // 1) Front Nose Optical Sensor Lens (recessed sapphire glass dome + anodized lens ring)
+  const noseGroup = new THREE.Group();
+  noseGroup.position.set(0, 0.196, 0.170);
+  noseGroup.rotation.x = -18 * DEG2RAD;
+
+  // Dark recessed optical housing plate sitting cleanly flush on front cylinder face (z = +0.007 m)
+  const backPlateGeo = new THREE.CylinderGeometry(0.0315, 0.0315, 0.0012, 48);
+  backPlateGeo.rotateX(Math.PI / 2);
+  const backPlate = new THREE.Mesh(backPlateGeo, mats.hub_dish_dark);
+  backPlate.position.z = 0.0077;
+  noseGroup.add(backPlate);
+
+  const lensRing = new THREE.Mesh(new THREE.TorusGeometry(0.0315, 0.0024, 14, 48), mats.metal_dark);
+  lensRing.position.z = 0.0086;
+  noseGroup.add(lensRing);
+
+  const glassDome = new THREE.Mesh(new THREE.SphereGeometry(0.0292, 36, 20, 0, Math.PI * 2, 0, Math.PI * 0.5), mats.optical_glass);
+  glassDome.rotation.x = Math.PI / 2;
+  glassDome.scale.set(1, 0.22, 1);
+  glassDome.position.z = 0.0083;
+  noseGroup.add(glassDome);
+
+  // Subtle metallic camera pupil ring seated cleanly on the convex glass dome
+  const innerOptic = new THREE.Mesh(new THREE.TorusGeometry(0.0115, 0.0009, 10, 32), mats.actuator_grey);
+  innerOptic.position.z = 0.0145;
+  noseGroup.add(innerOptic);
+
+  bodyPivot.add(noseGroup);
+
+  // 2) Subtle dark rubber waist seam trim along hull parting line (y = 0.162 m)
+  const seamPts = [];
+  const segs = 72;
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const sgnC = Math.sign(ca);
+    const sgnS = Math.sign(sa);
+    // Match superellipsoid n2=0.72 contour at body equator (rx=0.178, ry=0.106)
+    const z = sgnC * Math.pow(Math.abs(ca), 0.72) * 0.1785;
+    const x = sgnS * Math.pow(Math.abs(sa), 0.72) * 0.1065;
+    seamPts.push(new THREE.Vector3(x, 0.162, z));
+  }
+  const seamCurve = new THREE.CatmullRomCurve3(seamPts, true);
+  const seamGeo = new THREE.TubeGeometry(seamCurve, 96, 0.0022, 8, true);
+  const seamMesh = new THREE.Mesh(seamGeo, mats.rubber_trim);
+  bodyPivot.add(seamMesh);
+
+  // 3) Hip Harmonic-Drive Cover Bolts & Center Ring (FL, FR, RL, RR)
+  const hipBoltGeo = new THREE.CylinderGeometry(0.0024, 0.0024, 0.0024, 10);
+  hipBoltGeo.rotateZ(Math.PI / 2);
+  const hipRingGeo = new THREE.TorusGeometry(0.022, 0.0022, 12, 36);
+  hipRingGeo.rotateY(Math.PI / 2);
+  const hipCapGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.003, 28);
+  hipCapGeo.rotateZ(Math.PI / 2);
+
+  for (const def of LEG_DEFS) {
+    const hx = def.sx * 0.1482;
+    const hy = SPEC.hipY;
+    const hz = def.sz * SPEC.hipZ;
+
+    const ring = new THREE.Mesh(hipRingGeo, mats.metal_dark);
+    ring.position.set(hx, hy, hz);
+    bodyPivot.add(ring);
+
+    const cap = new THREE.Mesh(hipCapGeo, mats.actuator_grey);
+    cap.position.set(hx, hy, hz);
+    bodyPivot.add(cap);
+
+    for (let k = 0; k < 6; k++) {
+      const ang = (k / 6) * Math.PI * 2;
+      const b = new THREE.Mesh(hipBoltGeo, mats.stainless_bolt);
+      b.position.set(hx + def.sx * 0.0005, hy + Math.cos(ang) * 0.036, hz + Math.sin(ang) * 0.036);
+      bodyPivot.add(b);
+    }
+  }
+
+  // 4) Steer Actuator Top Cap Ring & 4 Stainless Fasteners (attached to each leg's levelPivot)
+  const stRingGeo = new THREE.TorusGeometry(0.0265, 0.0018, 12, 36);
+  stRingGeo.rotateX(Math.PI / 2);
+  const stCapGeo = new THREE.CylinderGeometry(0.011, 0.011, 0.0024, 24);
+  const stBoltGeo = new THREE.CylinderGeometry(0.0020, 0.0020, 0.0022, 10);
+
+  for (const def of LEG_DEFS) {
+    const lp = legRig[def.id].levelPivot;
+    const topY = 0.0305;
+
+    const topRing = new THREE.Mesh(stRingGeo, mats.metal_silver);
+    topRing.position.set(0, topY, 0);
+    lp.add(topRing);
+
+    const centerDisc = new THREE.Mesh(stCapGeo, mats.metal_dark);
+    centerDisc.position.set(0, topY + 0.0004, 0);
+    lp.add(centerDisc);
+
+    for (let k = 0; k < 4; k++) {
+      const ang = (k / 4) * Math.PI * 2 + Math.PI / 4;
+      const b = new THREE.Mesh(stBoltGeo, mats.stainless_bolt);
+      b.position.set(Math.cos(ang) * 0.020, topY + 0.0006, Math.sin(ang) * 0.020);
+      lp.add(b);
+    }
+  }
+
+  // 5) Soft Radial Contact Shadow (AO) under the chassis on ground plane
+  contactShadowMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.76, 0.82),
+    new THREE.MeshBasicMaterial({
+      map: createContactShadowTexture(),
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    })
+  );
+  contactShadowMesh.rotation.x = -Math.PI / 2;
+  contactShadowMesh.position.y = 0.003;
+  robotRoot.add(contactShadowMesh);
 }
 
 function createUltrasonicVisuals() {
@@ -399,7 +1011,7 @@ function createUltrasonicVisuals() {
     const coneMat = new THREE.MeshBasicMaterial({
       color: def.installed ? 0x16a34a : 0x0284c7,
       transparent: true,
-      opacity: def.installed ? 0.16 : 0.10,
+      opacity: def.installed ? 0.14 : 0.09,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
@@ -414,7 +1026,7 @@ function createUltrasonicVisuals() {
     const lineMat = new THREE.LineBasicMaterial({
       color: def.installed ? 0x16a34a : 0x0284c7,
       transparent: true,
-      opacity: 0.7,
+      opacity: 0.65,
     });
     const rayLine = new THREE.Line(lineGeo, lineMat);
     originGroup.add(rayLine);
@@ -439,19 +1051,30 @@ function loadChassisModel() {
   loader.load(
     './assets/beta_chassis_basic.glb',
     (gltf) => {
+      const mats = createSurfaceMaterials();
+      estopMaterial = mats.estop_red;
+      chestAccentMaterial = mats.chest_accent;
+
       const partMap = new Map();
       gltf.scene.traverse((obj) => {
         if (obj.isMesh) {
+          // Generate clean box-projected UVs for brushed/anodized/clearcoat surface micro-textures
+          if (!obj.geometry.attributes.uv) {
+            generateBoxUVs(obj.geometry, 7.5);
+          }
+          // Replace basic glTF material with high-realism studio PBR material
+          const matName = obj.material && obj.material.name;
+          if (matName && mats[matName]) {
+            obj.material = mats[matName];
+          }
           obj.castShadow = true;
           obj.receiveShadow = true;
           partMap.set(obj.name, obj);
-          if (obj.name === 'estop_button') {
-            estopMaterial = obj.material;
-          }
         }
       });
 
       const assigned = new Set();
+      const wheelGeos = createSharedWheelGeometries();
 
       // Build 12-DOF kinematic tree for each leg
       for (const def of LEG_DEFS) {
@@ -501,9 +1124,11 @@ function loadChassisModel() {
         attach(`wheel_fork_${def.id}`, steerPivot, steerPos);
         attach(`wheel_fender_${def.id}`, steerPivot, steerPos);
 
-        // Rotates with drive wheel: wheel_tire, wheel_hub
-        attach(`wheel_tire_${def.id}`, wheelPivot, wheelPos);
-        attach(`wheel_hub_${def.id}`, wheelPivot, wheelPos);
+        // Upgrade drive wheels with high-detail 3D treaded tire + 6-bolt CNC hub motor assembly
+        assigned.add(`wheel_tire_${def.id}`);
+        assigned.add(`wheel_hub_${def.id}`);
+        const detailedWheel = buildDetailedWheelGroup(wheelGeos, mats);
+        wheelPivot.add(detailedWheel);
 
         legRig[def.id] = { hipPivot, levelPivot, steerPivot, wheelPivot, def };
       }
@@ -515,6 +1140,7 @@ function loadChassisModel() {
         }
       }
 
+      addChassisFineDetails(mats);
       createUltrasonicVisuals();
       modelLoaded = true;
       updateKinematicsVisuals();
@@ -636,6 +1262,14 @@ function updateKinematicsVisuals() {
   if (Number.isFinite(minContactY)) {
     bodyPivot.position.y = -minContactY;
     robotRoot.updateMatrixWorld(true);
+  }
+
+  if (contactShadowMesh) {
+    // Ground clearance ranges roughly from -0.05m (crouched) to +0.065m (standing)
+    const hNorm = THREE.MathUtils.clamp((bodyPivot.position.y + 0.05) / 0.115, 0, 1);
+    contactShadowMesh.material.opacity = THREE.MathUtils.lerp(0.95, 0.48, hNorm);
+    const s = THREE.MathUtils.lerp(0.92, 1.15, hNorm);
+    contactShadowMesh.scale.set(s, s, 1);
   }
 }
 
@@ -1369,8 +2003,8 @@ function resetRobot() {
   }
   syncPostureSlidersFromState();
   resetTrail();
-  camera.position.set(1.15, 0.92, 1.35);
-  controls.target.set(0, 0.16, 0);
+  camera.position.set(0.95, 0.72, 1.08);
+  controls.target.set(0, 0.15, 0);
   controls.update();
 }
 
@@ -1384,6 +2018,14 @@ function animate(now) {
   requestAnimationFrame(animate);
   const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
   lastTime = now;
+
+  // Subtle double-beat heartbeat pulse on chest LED accent (RGB 255,70,0 per spec)
+  if (chestAccentMaterial) {
+    const cycle = (now * 0.001) % 1.6;
+    const beat1 = Math.exp(-Math.pow((cycle - 0.18) / 0.07, 2));
+    const beat2 = 0.7 * Math.exp(-Math.pow((cycle - 0.38) / 0.08, 2));
+    chestAccentMaterial.emissiveIntensity = 0.35 + 0.75 * Math.max(beat1, beat2);
+  }
 
   // 1. Velocity command
   const cmd = computeVelocityCommand(dt);
